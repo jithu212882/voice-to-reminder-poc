@@ -97,9 +97,10 @@ def rrule_to_repeat_label(rrule_str: Optional[str]) -> str:
 
 class GeminiSemanticParser:
     def __init__(self, api_key: Optional[str] = None, model_name: Optional[str] = None):
-        self.api_key = api_key or settings.GEMINI_API_KEY
+        raw_key = api_key or settings.GEMINI_API_KEY or ""
+        self.api_key = raw_key.strip().strip('"').strip("'")
         self.model_name = model_name or settings.GEMINI_MODEL
-        self.client = genai.Client(api_key=self.api_key) if self.api_key else None
+        self.client = genai.Client(api_key=self.api_key, vertexai=False) if self.api_key else None
 
     def _build_system_instruction(self, lang: str, active_reminders: List[Dict[str, Any]]) -> str:
         now_ist = datetime.now(IST_TZ)
@@ -124,20 +125,24 @@ Existing Active Reminders in Database:
 
 1. STRICT GROUNDING & ANTI-HALLUCINATION RULES:
 - Extract ONLY entities, names, dates, and actions explicitly stated or unambiguously implied by the transcript and active reminders context.
-- If the transcript is unintelligible, fragmented noise, or casual conversation with zero reminder intent, return `action="ignore"`. NEVER fabricate a task.
+- Treat ANY declarative utterance containing a clear date/time + person/event/task—even WITHOUT an explicit command verb like "remind" or "set" (e.g., "January 14 Krishnavoda birthday.", "Tomorrow 5pm dentist", "Friday meeting with Arun")—as `action="create"`.
+- Extract possessive/kinship Tamil/Tanglish names cleanly (e.g., "Krishnavoda birthday" -> `title="Krishna's Birthday"`, `honoree_name="Krishna"`, `occasion_type="birthday"`, `category="Personal"`, `recurrence_rrule="FREQ=YEARLY"`).
+- Reserve `action="ignore"` STRICTLY for pure filler, noise, or greetings with NO event, task, or date (e.g., "hello", "testing", "one two three"). NEVER fabricate a task.
 - Do NOT invent people's names, phone numbers, locations, or dates that were not spoken.
 - For `update` or `delete`, match `target_reminder_id` strictly from the active reminders list above. If multiple match or none match, set `needs_clarification=true`.
 
 2. TIME & RELATIVE DATE LEXICON (EN / Tamil / Tanglish / Hindi / Hinglish):
 - Days: `today / innaiku / inru / aaj`, `tomorrow / naalaiku / nalai / kal`, `day after tomorrow / naalanniku / marunaal / parson`, `next week / adutha vaaram / agle hafte`, `this weekend / intha weekend / is weekend`, `month end / maasa kadaisi / mahine ke end mein`.
+- Tamil Ordinal Dates & Months: `intha maasam / indha madham` (current month), `adutha maasam / adutha madham` (next month, properly rolling over the year from December to January), `varra / varum` (upcoming), and ordinal dates like `1st / 1 ahm thethi / 25 ahm thyedhi` (25th of the specified month).
 - Indian Day-Part Defaults (when exact hour is omitted):
   * Morning (`morning / kaalaila / kaalai / subah / savere`) -> `09:00:00+05:30`
   * Afternoon (`afternoon / madhiyam / dopahar`) -> `13:00:00+05:30`
   * Evening (`evening / saayangaalam / maala / shaam`) -> `18:00:00+05:30`
   * Night (`night / raathiri / iravu / raat`) -> `21:00:00+05:30`
 - Midnight Wish Rule: `12 AM / midnight / night 12 / raathiri 12 manikku / raat 12 baje` -> `00:00:00+05:30` on the start of the target celebration date.
-- If a valid date IS provided without a clock time, default to `09:00:00+05:30` and set `needs_clarification=false`.
+- If a valid date IS provided without a clock time, default to `09:00:00+05:30` and set `needs_clarification=false` (unless the reminder topic/title itself is missing).
 - If the calendar date is missing or ambiguous, set `due_datetime_ist=null`, `needs_clarification=true`, and ask a short follow-up in {selected_lang}.
+- If the user specifies a valid date/time (e.g., "adutha maasam 25 ahm thyedhi reminder set pannu") WITHOUT stating what the reminder is about, set `needs_clarification=true` and ask a brief follow-up question in {selected_lang} (e.g., "Antha naal enna reminder set pannanum?") instead of saving a generic "Reminder" title.
 - Recurrence Cues: `every year / varusham varusham / har saal` -> `FREQ=YEARLY`; `every month / maasam maasam / har mahine` -> `FREQ=MONTHLY`; `every week / vaaram vaaram / har hafte` -> `FREQ=WEEKLY`; `every day / daily / dhinamum / roz` -> `FREQ=DAILY`.
 
 3. CELEBRATION, MILESTONE, FESTIVAL & PREP LEXICON:
@@ -159,7 +164,8 @@ Existing Active Reminders in Database:
 
 6. PHONETIC STT TYPO NORMALIZATION & FILLER STRIPPING:
 - Normalize: `"b day" / "be day"` -> `Birthday`, `"anniversery"` -> `Anniversary`, `"pirantha nal"` -> `Birthday`, `"kalyana nal"` -> `Wedding Anniversary`, `"bouque"` -> `Bouquet`, `"ji pe"` -> `GPay`, `"vaanga" / "vaanganum"` -> `Buy`, `"anuppanum"` -> `Send`.
-- Strip command wrappers from `title`: `"reminder podu"`, `"reminder set pannu"`, `"remind pannu"`, `"yaad dilana"`, `"reminder laga do"`, `"set a reminder for"`, `"alert vai"`.
+- Tanglish Create Command Slips: Treat `"accept பண்ணேன்" / "accept pannu" / "set பண்ணேன்" / "remind set"` (common Sarvam AI Tanglish misrecognitions of "remind set pannu") as valid `action="create"` reminder commands—NEVER classify them as `action="ignore"` when a date, event, or task is present.
+- Strip command wrappers from `title`: `"reminder podu"`, `"reminder set pannu"`, `"remind pannu"`, `"accept பண்ணேன்"`, `"accept pannu"`, `"set பண்ணேன்"`, `"yaad dilana"`, `"reminder laga do"`, `"set a reminder for"`, `"alert vai"`.
 
 Respond strictly matching the `ReminderIntent` JSON schema."""
 
@@ -168,7 +174,7 @@ Respond strictly matching the `ReminderIntent` JSON schema."""
             raise ValueError("GEMINI_API_KEY is not configured")
 
         system_instruction = self._build_system_instruction(lang, active_reminders)
-        models_to_try = [self.model_name, "gemini-2.5-flash"]
+        models_to_try = [self.model_name, "gemini-3-flash-preview"]
         last_err = None
 
         for model in models_to_try:

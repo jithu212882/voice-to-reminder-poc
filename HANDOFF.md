@@ -1,4 +1,4 @@
-# Zunotel V2 Multilingual Voice-to-Reminder — Dev Team Handoff
+# Voice-to-Text POC (`voice-to-reminder`) — Dev Team Handoff
 
 ## 1. Architecture Overview
 - **Backend**: FastAPI (`main.py`) with a **Pre-Parser Noise & Gibberish Gate** (`filter_noise_transcript`) and a **Hybrid Real-Time STT Router** (`/ws/voice?lang={en|ta|hi}`), keeping `DEEPGRAM_API_KEY`, `SARVAM_API_KEY`, and `GEMINI_API_KEY` strictly on the server.

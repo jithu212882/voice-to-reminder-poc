@@ -40,7 +40,7 @@ class GeminiReminderParser(BaseReminderParser):
             f"Extract the reminder details following the schema:"
         )
 
-        models_to_try = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.0-flash"]
+        models_to_try = ["gemini-3.5-flash-lite", "gemini-3-flash-preview", "gemini-3.8-flash"]
         last_err = None
 
         for model_name in models_to_try:

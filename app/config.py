@@ -1,6 +1,9 @@
 import os
 from typing import Literal
+from dotenv import load_dotenv
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+load_dotenv(override=True)
 
 class Settings(BaseSettings):
     STT_PROVIDER: Literal["groq", "sarvam", "local_whisper", "deepgram"] = "groq"
@@ -10,7 +13,7 @@ class Settings(BaseSettings):
     GROQ_API_KEY: str = ""
     SARVAM_API_KEY: str = ""
     GEMINI_API_KEY: str = ""
-    GEMINI_MODEL: str = "gemini-3-flash-preview"
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
     DEEPGRAM_API_KEY: str = ""
     LOCAL_WHISPER_SIZE: str = "base"
 

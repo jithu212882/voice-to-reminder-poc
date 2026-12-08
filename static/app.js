@@ -23,6 +23,9 @@ document.addEventListener("DOMContentLoaded", () => {
   let mediaStream = null;
   let mediaRecorder = null;
   let sessionTranscript = "";
+  let finalFallbackTimer = null;
+  let manualParseTimer = null;
+  let manualParseAbortController = null;
 
   // Language Selector
   langButtons.forEach((btn) => {
@@ -57,9 +60,60 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  // Handle direct manual typing into contenteditable transcript box
+  async function parseManualTranscript(text) {
+    const clean = (text || "").trim();
+    if (!clean || clean.split(/\s+/).length < 2) return;
+
+    if (manualParseAbortController) {
+      manualParseAbortController.abort();
+    }
+    manualParseAbortController = new AbortController();
+
+    try {
+      const res = await fetch("/api/parse", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ transcript: clean, lang: selectedLang }),
+        signal: manualParseAbortController.signal,
+      });
+      if (res.ok) {
+        const parsed = await res.json();
+        if (parsed.action === "ignore") {
+          showClarification("");
+          return;
+        }
+        if (parsed.intent && parsed.intent.needs_clarification) {
+          showClarification(parsed.intent.clarification_question);
+        } else {
+          showClarification("");
+        }
+        if (parsed.title || parsed.date) {
+          populateReminderCard(parsed);
+        }
+      }
+    } catch (err) {
+      if (err.name !== "AbortError") {
+        console.error("Manual transcript parse error:", err);
+      }
+    }
+  }
+
+  // Handle direct manual typing into contenteditable transcript box (700ms debounce)
   transcriptBox.addEventListener("input", () => {
     sessionTranscript = transcriptBox.innerText;
+    if (manualParseTimer) clearTimeout(manualParseTimer);
+    manualParseTimer = setTimeout(() => {
+      parseManualTranscript(sessionTranscript);
+    }, 700);
+  });
+
+  // Trigger immediate parse on Enter (without Shift)
+  transcriptBox.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      if (manualParseTimer) clearTimeout(manualParseTimer);
+      parseManualTranscript(transcriptBox.innerText);
+    }
   });
 
   // Set default form values
@@ -96,6 +150,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // Start Audio Recording & WebSocket using MediaRecorder (250ms timeslices)
   async function startRecording() {
     try {
+      resetFormDefaults();
       showClarification("");
       mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -126,11 +181,38 @@ document.addEventListener("DOMContentLoaded", () => {
       };
 
       socket.onmessage = (event) => {
+        console.log("[WS RECV]", event.data);
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === "interim") {
             updateTranscriptView(msg.text, !msg.is_final);
+            if (msg.is_final && msg.text) {
+              if (finalFallbackTimer) clearTimeout(finalFallbackTimer);
+              const fallbackText = msg.text;
+              finalFallbackTimer = setTimeout(async () => {
+                try {
+                  const res = await fetch("/api/parse", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ transcript: fallbackText, lang: selectedLang }),
+                  });
+                  if (res.ok) {
+                    const parsed = await res.json();
+                    if (parsed.title) {
+                      populateReminderCard(parsed);
+                    }
+                  }
+                } catch (err) {
+                  console.error("Fallback /api/parse error:", err);
+                }
+              }, 300);
+            }
           } else if (msg.type === "final") {
+            if (finalFallbackTimer) {
+              clearTimeout(finalFallbackTimer);
+              finalFallbackTimer = null;
+            }
+            console.log("[WS Final]", msg);
             sessionTranscript = msg.transcript || "";
             updateTranscriptView(sessionTranscript, false);
 
@@ -141,20 +223,39 @@ document.addEventListener("DOMContentLoaded", () => {
                 showClarification("");
               }
 
-              if (msg.record && msg.intent.action !== "delete") {
-                populateReminderCard(msg.record);
-              } else if (msg.intent.title) {
-                populateFromIntent(msg.intent);
+              if (msg.title) {
+                populateReminderCard({
+                  title: msg.title,
+                  category: msg.category,
+                  date: msg.date,
+                  time: msg.time,
+                  repeat: msg.repeat,
+                });
+              } else if (msg.intent.action === "create" || msg.intent.action === "update") {
+                if (msg.record) {
+                  populateReminderCard(msg.record);
+                } else {
+                  populateFromIntent(msg.intent);
+                }
               }
             }
 
             if (Array.isArray(msg.reminders)) {
               renderReminders(msg.reminders);
             }
+            if (!isRecording && socket && socket.readyState === WebSocket.OPEN) {
+              socket.close();
+            }
           } else if (msg.type === "ignored") {
             showClarification("");
+            if (!isRecording && socket && socket.readyState === WebSocket.OPEN) {
+              socket.close();
+            }
           } else if (msg.type === "error") {
             showClarification(msg.message || "An error occurred.");
+            if (!isRecording && socket && socket.readyState === WebSocket.OPEN) {
+              socket.close();
+            }
           }
         } catch (e) {
           console.error("Error handling message:", e);
@@ -183,23 +284,28 @@ document.addEventListener("DOMContentLoaded", () => {
     recordBtn.classList.remove("recording");
     recordLabel.textContent = "Record Reminder";
 
+    const sendStopControl = () => {
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "stop" }));
+      }
+    };
+
     if (mediaRecorder && mediaRecorder.state !== "inactive") {
+      mediaRecorder.onstop = () => {
+        sendStopControl();
+        if (mediaStream) {
+          mediaStream.getTracks().forEach((track) => track.stop());
+          mediaStream = null;
+        }
+      };
       mediaRecorder.stop();
       mediaRecorder = null;
-    }
-
-    if (mediaStream) {
-      mediaStream.getTracks().forEach((track) => track.stop());
-      mediaStream = null;
-    }
-
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify({ type: "flush" }));
-      setTimeout(() => {
-        if (socket && socket.readyState === WebSocket.OPEN) {
-          socket.close();
-        }
-      }, 600);
+    } else {
+      sendStopControl();
+      if (mediaStream) {
+        mediaStream.getTracks().forEach((track) => track.stop());
+        mediaStream = null;
+      }
     }
   }
 
@@ -212,9 +318,20 @@ document.addEventListener("DOMContentLoaded", () => {
     if (data.advance_alert) reminderAlert.value = data.advance_alert;
   }
 
+  function mapRruleToRepeat(rrule) {
+    if (!rrule) return "None";
+    const upper = rrule.toUpperCase();
+    if (upper.includes("FREQ=YEARLY")) return "Yearly";
+    if (upper.includes("FREQ=MONTHLY")) return "Monthly";
+    if (upper.includes("FREQ=WEEKLY")) return "Weekly";
+    if (upper.includes("FREQ=DAILY")) return "Daily";
+    return "None";
+  }
+
   function populateFromIntent(intent) {
     if (intent.title) reminderTitle.value = intent.title;
-    if (intent.category) reminderCategory.value = intent.category;
+    const validCategories = Array.from(reminderCategory.options).map((o) => o.value);
+    reminderCategory.value = validCategories.includes(intent.category) ? intent.category : "General";
     if (intent.due_datetime_ist) {
       const parts = intent.due_datetime_ist.split("T");
       if (parts.length === 2) {
@@ -222,6 +339,9 @@ document.addEventListener("DOMContentLoaded", () => {
         reminderTime.value = parts[1].slice(0, 5);
       }
     }
+    const repeatVal = mapRruleToRepeat(intent.recurrence_rrule);
+    const validRepeats = Array.from(reminderRepeat.options).map((o) => o.value);
+    reminderRepeat.value = validRepeats.includes(repeatVal) ? repeatVal : "None";
   }
 
   // Save Reminder Form Submit

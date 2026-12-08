@@ -59,7 +59,8 @@ async def transcribe_with_sarvam(audio_bytes: bytes, language_code: str) -> str:
     if not audio_bytes:
         return ""
 
-    headers = {"api-subscription-key": settings.SARVAM_API_KEY}
+    sarvam_key = settings.SARVAM_API_KEY.strip().strip('"').strip("'")
+    headers = {"api-subscription-key": sarvam_key}
     files = {"file": ("audio.webm", audio_bytes, "audio/webm")}
     data = {
         "model": "saaras:v4",
@@ -73,7 +74,8 @@ async def transcribe_with_sarvam(audio_bytes: bytes, language_code: str) -> str:
             files=files,
             data=data,
         )
-        response.raise_for_status()
+        if response.status_code >= 400:
+            raise RuntimeError(f"Sarvam API HTTP {response.status_code}: {response.text}")
         return response.json().get("transcript", "").strip()
 
 DEEPGRAM_KEYTERMS = [
@@ -216,14 +218,43 @@ async def process_final_utterance(
 
     session_state["in_clarification"] = bool(intent.needs_clarification)
     db_result = execute_reminder_intent(intent)
-    await websocket.send_json({
+
+    date_str = ""
+    time_str = "09:00"
+    if intent.due_datetime_ist:
+        try:
+            dt = datetime.fromisoformat(intent.due_datetime_ist)
+            date_str = dt.strftime("%Y-%m-%d")
+            time_str = dt.strftime("%H:%M")
+        except ValueError:
+            pass
+    repeat_label = rrule_to_repeat_label(intent.recurrence_rrule)
+
+    final_payload = {
         "type": "final",
         "transcript": cleaned_transcript,
+        "action": intent.action,
+        "title": intent.title,
+        "category": intent.category,
+        "date": date_str,
+        "time": time_str,
+        "repeat": repeat_label,
         "intent": intent.model_dump(),
         "executed": db_result["executed"],
         "record": db_result["record"],
         "reminders": get_reminders(),
-    })
+    }
+    print("[WS FINAL SENT]", json.dumps({
+        "type": "final",
+        "transcript": cleaned_transcript,
+        "action": intent.action,
+        "title": intent.title,
+        "category": intent.category,
+        "date": date_str,
+        "time": time_str,
+        "repeat": repeat_label,
+    }, ensure_ascii=False))
+    await websocket.send_json(final_payload)
 
     date_str = datetime.now().strftime("%Y-%m-%d")
     time_str = "09:00"
@@ -299,18 +330,62 @@ async def process_final_utterance(
 
     session_state["in_clarification"] = bool(intent.needs_clarification)
     db_result = execute_reminder_intent(intent)
-    await websocket.send_json({
+
+    date_str = ""
+    time_str = "09:00"
+    if intent.due_datetime_ist:
+        try:
+            dt = datetime.fromisoformat(intent.due_datetime_ist)
+            date_str = dt.strftime("%Y-%m-%d")
+            time_str = dt.strftime("%H:%M")
+        except ValueError:
+            pass
+    repeat_label = rrule_to_repeat_label(intent.recurrence_rrule)
+
+    final_payload = {
         "type": "final",
         "transcript": cleaned_transcript,
+        "action": intent.action,
+        "title": intent.title,
+        "category": intent.category,
+        "date": date_str,
+        "time": time_str,
+        "repeat": repeat_label,
         "intent": intent.model_dump(),
         "executed": db_result["executed"],
         "record": db_result["record"],
         "reminders": get_reminders(),
-    })
+    }
+    print("[WS FINAL SENT]", json.dumps({
+        "type": "final",
+        "transcript": cleaned_transcript,
+        "action": intent.action,
+        "title": intent.title,
+        "category": intent.category,
+        "date": date_str,
+        "time": time_str,
+        "repeat": repeat_label,
+    }, ensure_ascii=False))
+    await websocket.send_json(final_payload)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    sarvam_key = (settings.SARVAM_API_KEY or "").strip().strip('"').strip("'")
+    if sarvam_key:
+        logger.info(f"Sarvam Key Loaded: {sarvam_key[:4]}... (len={len(sarvam_key)})")
+    else:
+        logger.warning("Sarvam Key Loaded: <empty>")
+
+    gemini_key = (settings.GEMINI_API_KEY or "").strip().strip('"').strip("'")
+    if gemini_key:
+        logger.info(f"Gemini Key Loaded: {gemini_key[:6]}... (len={len(gemini_key)})")
+        if not gemini_key.startswith("AIza"):
+            logger.warning("GEMINI_API_KEY does not start with 'AIza' — expected a Google AI Studio API key.")
+    else:
+        logger.warning("Gemini Key Loaded: <empty>")
+    logger.info(f"Active Gemini Model: {settings.GEMINI_MODEL}")
+    logger.info(f"Active Gemini Model: {settings.GEMINI_MODEL}")
     logger.info(
         json.dumps({
             "event": "startup",
@@ -322,8 +397,8 @@ async def lifespan(app: FastAPI):
     logger.info(json.dumps({"event": "shutdown"}))
 
 app = FastAPI(
-    title="Zunotel Voice-to-Reminder Service",
-    description="Real-time multilingual voice reminder processing with Deepgram Live and Gemini 3 Flash.",
+    title="Voice-to-Text POC",
+    description="Real-time multilingual voice-to-reminder processing with Deepgram Live, Sarvam AI, and Gemini 3 Flash.",
     lifespan=lifespan,
 )
 
@@ -343,6 +418,35 @@ async def health_check() -> Dict[str, Any]:
         "active_stt_provider": settings.STT_PROVIDER,
         "active_parser_provider": settings.PARSER_PROVIDER,
         "gemini_model": settings.GEMINI_MODEL,
+    }
+
+@app.post("/api/parse")
+async def parse_transcript_rest(payload: Dict[str, Any]) -> Dict[str, Any]:
+    transcript = (payload.get("transcript") or "").strip()
+    lang = payload.get("lang", "en")
+    if not transcript:
+        raise HTTPException(status_code=400, detail="transcript is required")
+    parser = GeminiSemanticParser()
+    intent = await parser.parse(transcript, lang, get_reminders())
+    date_str = ""
+    time_str = "09:00"
+    if intent.due_datetime_ist:
+        try:
+            dt = datetime.fromisoformat(intent.due_datetime_ist)
+            date_str = dt.strftime("%Y-%m-%d")
+            time_str = dt.strftime("%H:%M")
+        except ValueError:
+            pass
+    return {
+        "type": "final",
+        "transcript": transcript,
+        "action": intent.action,
+        "title": intent.title,
+        "category": intent.category,
+        "date": date_str,
+        "time": time_str,
+        "repeat": rrule_to_repeat_label(intent.recurrence_rrule),
+        "intent": intent.model_dump(),
     }
 
 @app.get("/api/reminders")
@@ -419,11 +523,16 @@ async def voice_stream_endpoint(websocket: WebSocket, lang: str = Query(default=
                                         semantic_parser,
                                         session_state,
                                     )
+                                else:
+                                    await websocket.send_json({
+                                        "type": "ignored",
+                                        "transcript": "",
+                                    })
                             except Exception as exc:
-                                logger.error(f"Sarvam STT / Gemini error: {exc}")
+                                logger.exception(f"Sarvam STT / Gemini error: {exc}")
                                 await websocket.send_json({
                                     "type": "error",
-                                    "message": "Failed to process audio.",
+                                    "message": str(exc),
                                 })
                         break
         except WebSocketDisconnect:
@@ -432,24 +541,88 @@ async def voice_stream_endpoint(websocket: WebSocket, lang: str = Query(default=
             logger.error(f"WebSocket error (Sarvam route): {exc}")
         return
 
-    # Route English to Deepgram Live WebSocket
-    if not settings.DEEPGRAM_API_KEY:
-        await websocket.send_json({
-            "type": "error",
-            "message": "DEEPGRAM_API_KEY is not configured on the server.",
-        })
-        await websocket.close()
-        return
+    # Route English to Deepgram REST API (same clean MediaRecorder buffer as Sarvam)
+    if route["provider"] == "deepgram":
+        deepgram_key = (settings.DEEPGRAM_API_KEY or "").strip().strip('"').strip("'")
+        if not deepgram_key:
+            await websocket.send_json({
+                "type": "error",
+                "message": "DEEPGRAM_API_KEY is not configured on the server.",
+            })
+            await websocket.close()
+            return
 
-    dg_connection = DeepgramLiveConnection(selected_lang, settings.DEEPGRAM_API_KEY)
-    utterance_buffer: List[str] = []
+        audio_buffer = bytearray()
+        try:
+            while True:
+                message = await websocket.receive()
+                if "bytes" in message and message["bytes"]:
+                    audio_buffer.extend(message["bytes"])
+                    await websocket.send_json({
+                        "type": "interim",
+                        "text": "Listening...",
+                        "is_final": False,
+                    })
+                elif "text" in message and message["text"]:
+                    try:
+                        payload = json.loads(message["text"])
+                    except Exception:
+                        payload = {"type": message["text"]}
+                    if payload.get("type") in ["stop", "finish", "flush"]:
+                        if audio_buffer:
+                            try:
+                                async with httpx.AsyncClient(timeout=30.0) as client:
+                                    resp = await client.post(
+                                        "https://api.deepgram.com/v1/listen",
+                                        params={
+                                            "model": "nova-3",
+                                            "language": "en-IN",
+                                            "smart_format": "true",
+                                            "punctuate": "true",
+                                        },
+                                        headers={
+                                            "Authorization": f"Token {deepgram_key}",
+                                            "Content-Type": "audio/webm",
+                                        },
+                                        content=bytes(audio_buffer),
+                                    )
+                                    if resp.status_code >= 400:
+                                        raise RuntimeError(f"Deepgram API HTTP {resp.status_code}: {resp.text}")
+                                    res_json = resp.json()
+                                    channels = res_json.get("results", {}).get("channels", [])
+                                    alts = channels[0].get("alternatives", []) if channels else []
+                                    transcript = alts[0].get("transcript", "").strip() if alts else ""
 
-    try:
-        await dg_connection.connect()
-    except Exception as exc:
-        logger.error(f"Failed to connect to Deepgram Live: {exc}")
-        await websocket.send_json({"type": "error", "message": "Unable to connect to speech service."})
-        await websocket.close()
+                                if transcript:
+                                    await websocket.send_json({
+                                        "type": "interim",
+                                        "text": transcript,
+                                        "is_final": True,
+                                    })
+                                    await process_final_utterance(
+                                        websocket,
+                                        transcript,
+                                        "deepgram",
+                                        selected_lang,
+                                        semantic_parser,
+                                        session_state,
+                                    )
+                                else:
+                                    await websocket.send_json({
+                                        "type": "ignored",
+                                        "transcript": "",
+                                    })
+                            except Exception as exc:
+                                logger.exception(f"Deepgram STT / Gemini error: {exc}")
+                                await websocket.send_json({
+                                    "type": "error",
+                                    "message": str(exc),
+                                })
+                        break
+        except WebSocketDisconnect:
+            logger.info("WebSocket voice client disconnected (Deepgram route)")
+        except Exception as exc:
+            logger.error(f"WebSocket error (Deepgram route): {exc}")
         return
 
     async def receive_from_deepgram():
