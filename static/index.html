@@ -17,6 +17,12 @@
       <p class="app-subtitle">Speak naturally to create and schedule your reminders</p>
       
       <div class="record-wrapper">
+        <div class="lang-selector" role="group" aria-label="Language">
+          <button type="button" class="lang-btn active" data-lang="en">EN</button>
+          <button type="button" class="lang-btn" data-lang="ta">தமிழ்</button>
+          <button type="button" class="lang-btn" data-lang="hi">हिंदी</button>
+        </div>
+
         <button id="record-btn" class="record-button" type="button">
           <span class="mic-icon-wrapper">
             <svg class="mic-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -38,6 +44,7 @@
         <button id="clear-transcript-btn" class="text-link-btn" type="button">Clear</button>
       </div>
       <div id="transcript-box" class="transcript-box" contenteditable="true" data-placeholder="Click 'Record Reminder' and speak, or type here directly..."></div>
+      <div id="clarification-banner" class="clarification-banner" hidden></div>
     </section>
 
     <!-- Bottom: Editable Reminder Card -->
@@ -53,6 +60,11 @@
           <div class="form-group">
             <label for="reminder-category">Category</label>
             <select id="reminder-category" name="category">
+              <option value="General">General</option>
+              <option value="Work">Work</option>
+              <option value="Personal">Personal</option>
+              <option value="Health">Health</option>
+              <option value="Finance">Finance</option>
               <option value="To-Do">To-Do</option>
               <option value="Birthday">Birthday</option>
               <option value="Anniversary">Anniversary</option>

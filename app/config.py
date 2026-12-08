@@ -10,6 +10,7 @@ class Settings(BaseSettings):
     GROQ_API_KEY: str = ""
     SARVAM_API_KEY: str = ""
     GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = "gemini-3-flash-preview"
     DEEPGRAM_API_KEY: str = ""
     LOCAL_WHISPER_SIZE: str = "base"
 

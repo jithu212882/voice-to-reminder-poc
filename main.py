@@ -1,20 +1,33 @@
+import asyncio
 import json
 import logging
+import re
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlencode
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+import httpx
+import websockets
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import settings
-from app.database import create_reminder, delete_reminder, get_reminders, init_db
+from app.database import (
+    create_reminder,
+    delete_reminder,
+    get_reminders,
+    init_db,
+    update_reminder,
+)
 from app.parser.base import ReminderSchema
-from app.parser.factory import ParserFactory
-from app.stt.factory import STTFactory
-from app.vad import SileroVADBuffer
+from app.parser.semantic_parser import (
+    GeminiSemanticParser,
+    ReminderIntent,
+    rrule_to_repeat_label,
+)
 
 # Structured logging configuration for DevOps
 class DevOpsJsonFormatter(logging.Formatter):
@@ -34,23 +47,283 @@ log_handler.setFormatter(DevOpsJsonFormatter())
 logging.basicConfig(level=logging.INFO, handlers=[log_handler])
 logger = logging.getLogger("voice_reminder_service")
 
+LANGUAGE_ROUTING = {
+    "en": {"provider": "deepgram", "language": "en-IN", "model": "nova-3"},
+    "hi": {"provider": "sarvam", "language": "hi-IN", "model": "saaras:v4"},
+    "ta": {"provider": "sarvam", "language": "ta-IN", "model": "saaras:v4"},
+}
+
+async def transcribe_with_sarvam(audio_bytes: bytes, language_code: str) -> str:
+    if not settings.SARVAM_API_KEY:
+        raise ValueError("SARVAM_API_KEY is not configured on the server.")
+    if not audio_bytes:
+        return ""
+
+    headers = {"api-subscription-key": settings.SARVAM_API_KEY}
+    files = {"file": ("audio.webm", audio_bytes, "audio/webm")}
+    data = {
+        "model": "saaras:v4",
+        "mode": "codemix",
+        "language_code": language_code,
+    }
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        response = await client.post(
+            "https://api.sarvam.ai/speech-to-text",
+            headers=headers,
+            files=files,
+            data=data,
+        )
+        response.raise_for_status()
+        return response.json().get("transcript", "").strip()
+
+DEEPGRAM_KEYTERMS = [
+    "Zunotel",
+    "birthday",
+    "anniversary",
+    "wedding anniversary",
+    "piranthanaal",
+    "janamdin",
+    "salgirah",
+    "Amma",
+    "Appa",
+    "Anna",
+    "Akka",
+    "Thambi",
+    "Thangachi",
+    "Anni",
+    "Bhai",
+    "Didi",
+    "Bhabhi",
+    "Pongal",
+    "Deepavali",
+    "Diwali",
+    "Onam",
+    "Eid",
+    "bouquet",
+    "grahapravesam",
+    "valai kaappu",
+    "naalaiku",
+    "subah",
+    "shaam",
+    "GPay",
+    "PhonePe",
+    "UPI",
+    "EMI",
+    "dentist",
+    "standup",
+]
+
+FILLER_WORDS = {"uh", "um", "ah", "hmm", "aa", "eh"}
+CLARIFICATION_SINGLE_WORDS = {"cancel", "delete", "yes", "vendam", "haan", "nahi"}
+
+def filter_noise_transcript(raw_transcript: str, in_clarification: bool = False) -> Optional[str]:
+    """Strip filler vocalizations and reject noise/gibberish before calling Gemini."""
+    if not raw_transcript or not raw_transcript.strip():
+        return None
+
+    tokens = raw_transcript.strip().split()
+    meaningful = [
+        t for t in tokens
+        if re.sub(r"[^\w]", "", t).lower() not in FILLER_WORDS
+        and re.sub(r"[^\w]", "", t) != ""
+    ]
+
+    if not meaningful:
+        return None
+
+    if len(meaningful) < 2:
+        single = re.sub(r"[^\w]", "", meaningful[0]).lower()
+        if in_clarification and single in CLARIFICATION_SINGLE_WORDS:
+            return " ".join(meaningful)
+        return None
+
+    return " ".join(meaningful)
+
+class DeepgramLiveConnection:
+    """Manages a live WebSocket connection to Deepgram's streaming API."""
+
+    def __init__(self, lang: str, api_key: str):
+        route = LANGUAGE_ROUTING.get(lang, LANGUAGE_ROUTING["en"])
+        params = urlencode(
+            {
+                "model": route["model"],
+                "language": route["language"],
+                "smart_format": "true",
+                "interim_results": "true",
+                "endpointing": "400",
+                "keyterm": DEEPGRAM_KEYTERMS,
+            },
+            doseq=True,
+        )
+        self.url = f"wss://api.deepgram.com/v1/listen?{params}"
+        self.headers = {"Authorization": f"Token {api_key}"}
+        self.ws: Optional[websockets.WebSocketClientProtocol] = None
+
+    async def connect(self) -> None:
+        self.ws = await websockets.connect(self.url, additional_headers=self.headers)
+
+    async def send_audio(self, data: bytes) -> None:
+        if self.ws:
+            await self.ws.send(data)
+
+    async def finish(self) -> None:
+        if self.ws:
+            try:
+                await self.ws.send(json.dumps({"type": "CloseStream"}))
+            except Exception:
+                pass
+            try:
+                await self.ws.close()
+            except Exception:
+                pass
+            self.ws = None
+
+def execute_reminder_intent(intent: ReminderIntent) -> Dict[str, Any]:
+    """Execute create, update, or delete against reminders.db when clarification is not needed."""
+    result: Dict[str, Any] = {"executed": False, "record": None}
+    if intent.needs_clarification:
+        return result
+
+async def process_final_utterance(
+    websocket: WebSocket,
+    raw_transcript: str,
+    provider_used: str,
+    selected_lang: str,
+    semantic_parser: GeminiSemanticParser,
+    session_state: Dict[str, bool],
+) -> None:
+    logger.info(
+        json.dumps({
+            "event": "stt_final_transcript",
+            "provider_used": provider_used,
+            "raw_stt_transcript": raw_transcript,
+        })
+    )
+    cleaned_transcript = filter_noise_transcript(
+        raw_transcript, in_clarification=session_state.get("in_clarification", False)
+    )
+    if not cleaned_transcript:
+        await websocket.send_json({"type": "ignored", "transcript": raw_transcript})
+        return
+
+    active_reminders = get_reminders()
+    intent = await semantic_parser.parse(cleaned_transcript, selected_lang, active_reminders)
+
+    if intent.action == "ignore":
+        session_state["in_clarification"] = False
+        await websocket.send_json({"type": "ignored", "transcript": raw_transcript})
+        return
+
+    session_state["in_clarification"] = bool(intent.needs_clarification)
+    db_result = execute_reminder_intent(intent)
+    await websocket.send_json({
+        "type": "final",
+        "transcript": cleaned_transcript,
+        "intent": intent.model_dump(),
+        "executed": db_result["executed"],
+        "record": db_result["record"],
+        "reminders": get_reminders(),
+    })
+
+    date_str = datetime.now().strftime("%Y-%m-%d")
+    time_str = "09:00"
+    if intent.due_datetime_ist:
+        try:
+            dt = datetime.fromisoformat(intent.due_datetime_ist)
+            date_str = dt.strftime("%Y-%m-%d")
+            time_str = dt.strftime("%H:%M")
+        except ValueError:
+            pass
+
+    repeat_label = rrule_to_repeat_label(intent.recurrence_rrule)
+
+    if intent.action == "create":
+        record = create_reminder({
+            "title": intent.title or "Untitled Reminder",
+            "category": intent.category,
+            "date": date_str,
+            "time": time_str,
+            "repeat": repeat_label,
+            "advance_alert": "Morning of event",
+            "recurrence_rrule": intent.recurrence_rrule,
+        })
+        result = {"executed": True, "record": record}
+    elif intent.action == "update" and intent.target_reminder_id is not None:
+        update_payload: Dict[str, Any] = {
+            "category": intent.category,
+            "repeat": repeat_label,
+            "recurrence_rrule": intent.recurrence_rrule,
+        }
+        if intent.title:
+            update_payload["title"] = intent.title
+        if intent.due_datetime_ist:
+            update_payload["date"] = date_str
+            update_payload["time"] = time_str
+        record = update_reminder(intent.target_reminder_id, update_payload)
+        result = {"executed": record is not None, "record": record}
+    elif intent.action == "delete" and intent.target_reminder_id is not None:
+        deleted = delete_reminder(intent.target_reminder_id)
+        result = {"executed": deleted, "record": {"id": intent.target_reminder_id}}
+
+    return result
+
+async def process_final_utterance(
+    websocket: WebSocket,
+    raw_transcript: str,
+    provider_used: str,
+    selected_lang: str,
+    semantic_parser: GeminiSemanticParser,
+    session_state: Dict[str, bool],
+) -> None:
+    logger.info(
+        json.dumps({
+            "event": "stt_final_transcript",
+            "provider_used": provider_used,
+            "raw_stt_transcript": raw_transcript,
+        })
+    )
+    cleaned_transcript = filter_noise_transcript(
+        raw_transcript, in_clarification=session_state.get("in_clarification", False)
+    )
+    if not cleaned_transcript:
+        await websocket.send_json({"type": "ignored", "transcript": raw_transcript})
+        return
+
+    active_reminders = get_reminders()
+    intent = await semantic_parser.parse(cleaned_transcript, selected_lang, active_reminders)
+
+    if intent.action == "ignore":
+        session_state["in_clarification"] = False
+        await websocket.send_json({"type": "ignored", "transcript": raw_transcript})
+        return
+
+    session_state["in_clarification"] = bool(intent.needs_clarification)
+    db_result = execute_reminder_intent(intent)
+    await websocket.send_json({
+        "type": "final",
+        "transcript": cleaned_transcript,
+        "intent": intent.model_dump(),
+        "executed": db_result["executed"],
+        "record": db_result["record"],
+        "reminders": get_reminders(),
+    })
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
     logger.info(
         json.dumps({
             "event": "startup",
-            "stt_provider": settings.STT_PROVIDER,
-            "parser_provider": settings.PARSER_PROVIDER,
-            "failover_enabled": settings.ENABLE_FAILOVER,
+            "stt_provider": "deepgram_live",
+            "gemini_model": settings.GEMINI_MODEL,
         })
     )
     yield
     logger.info(json.dumps({"event": "shutdown"}))
 
 app = FastAPI(
-    title="Voice-to-Reminder Service",
-    description="Production-ready modular voice reminder processing with pluggable STT and Parser engines.",
+    title="Zunotel Voice-to-Reminder Service",
+    description="Real-time multilingual voice reminder processing with Deepgram Live and Gemini 3 Flash.",
     lifespan=lifespan,
 )
 
@@ -62,7 +335,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# REST Endpoints
 @app.get("/health")
 async def health_check() -> Dict[str, Any]:
     return {
@@ -70,11 +342,7 @@ async def health_check() -> Dict[str, Any]:
         "timestamp": datetime.now().isoformat(),
         "active_stt_provider": settings.STT_PROVIDER,
         "active_parser_provider": settings.PARSER_PROVIDER,
-        "failover_enabled": settings.ENABLE_FAILOVER,
-        "providers": {
-            "stt": ["groq", "sarvam", "local_whisper"],
-            "parser": ["groq", "gemini", "local_rules"],
-        },
+        "gemini_model": settings.GEMINI_MODEL,
     }
 
 @app.get("/api/reminders")
@@ -95,112 +363,177 @@ async def remove_reminder(reminder_id: int) -> Dict[str, Any]:
     logger.info(f"Reminder deleted with ID: {reminder_id}")
     return {"status": "deleted", "id": reminder_id}
 
-# WebSocket Voice Stream
 @app.websocket("/ws/voice")
-async def voice_stream_endpoint(websocket: WebSocket):
+async def voice_stream_endpoint(websocket: WebSocket, lang: str = Query(default="en")):
     await websocket.accept()
-    logger.info("WebSocket voice client connected")
+    selected_lang = lang if lang in LANGUAGE_ROUTING else "en"
+    route = LANGUAGE_ROUTING[selected_lang]
+    logger.info(f"WebSocket voice client connected (lang={selected_lang}, provider={route['provider']})")
 
-    vad_buffer = SileroVADBuffer(
-        pause_duration_ms=1000,
-        min_speech_duration_ms=500,
-        threshold=0.50,
-    )
-    session_transcript_chunks: List[str] = []
+    semantic_parser = GeminiSemanticParser()
+    session_state = {"in_clarification": False}
+
+    # Route Tamil & Hindi to Sarvam AI STT
+    if route["provider"] == "sarvam":
+        if not settings.SARVAM_API_KEY:
+            await websocket.send_json({
+                "type": "error",
+                "message": "SARVAM_API_KEY is not configured on the server.",
+            })
+            await websocket.close()
+            return
+
+        audio_buffer = bytearray()
+        try:
+            while True:
+                message = await websocket.receive()
+                if "bytes" in message and message["bytes"]:
+                    audio_buffer.extend(message["bytes"])
+                    await websocket.send_json({
+                        "type": "interim",
+                        "text": "Listening...",
+                        "is_final": False,
+                    })
+                elif "text" in message and message["text"]:
+                    try:
+                        payload = json.loads(message["text"])
+                    except Exception:
+                        payload = {"type": message["text"]}
+                    if payload.get("type") in ["stop", "finish", "flush"]:
+                        if audio_buffer:
+                            try:
+                                transcript = await transcribe_with_sarvam(
+                                    bytes(audio_buffer), route["language"]
+                                )
+                                if transcript:
+                                    await websocket.send_json({
+                                        "type": "interim",
+                                        "text": transcript,
+                                        "is_final": True,
+                                    })
+                                    await process_final_utterance(
+                                        websocket,
+                                        transcript,
+                                        "sarvam",
+                                        selected_lang,
+                                        semantic_parser,
+                                        session_state,
+                                    )
+                            except Exception as exc:
+                                logger.error(f"Sarvam STT / Gemini error: {exc}")
+                                await websocket.send_json({
+                                    "type": "error",
+                                    "message": "Failed to process audio.",
+                                })
+                        break
+        except WebSocketDisconnect:
+            logger.info("WebSocket voice client disconnected (Sarvam route)")
+        except Exception as exc:
+            logger.error(f"WebSocket error (Sarvam route): {exc}")
+        return
+
+    # Route English to Deepgram Live WebSocket
+    if not settings.DEEPGRAM_API_KEY:
+        await websocket.send_json({
+            "type": "error",
+            "message": "DEEPGRAM_API_KEY is not configured on the server.",
+        })
+        await websocket.close()
+        return
+
+    dg_connection = DeepgramLiveConnection(selected_lang, settings.DEEPGRAM_API_KEY)
+    utterance_buffer: List[str] = []
+
+    try:
+        await dg_connection.connect()
+    except Exception as exc:
+        logger.error(f"Failed to connect to Deepgram Live: {exc}")
+        await websocket.send_json({"type": "error", "message": "Unable to connect to speech service."})
+        await websocket.close()
+        return
+
+    async def receive_from_deepgram():
+        try:
+            async for raw_msg in dg_connection.ws:
+                data = json.loads(raw_msg)
+                if data.get("type") != "Results":
+                    continue
+
+                channel = data.get("channel", {})
+                alternatives = channel.get("alternatives", [])
+                if not alternatives:
+                    continue
+
+                transcript = alternatives[0].get("transcript", "").strip()
+                is_final = bool(data.get("is_final", False))
+                speech_final = bool(data.get("speech_final", False))
+
+                if transcript:
+                    if not is_final:
+                        preview = " ".join(utterance_buffer + [transcript]).strip()
+                        await websocket.send_json({
+                            "type": "interim",
+                            "text": preview,
+                            "is_final": False,
+                        })
+                    else:
+                        utterance_buffer.append(transcript)
+                        full_utterance = " ".join(utterance_buffer).strip()
+                        await websocket.send_json({
+                            "type": "interim",
+                            "text": full_utterance,
+                            "is_final": True,
+                        })
+
+                        if speech_final or is_final:
+                            try:
+                                await process_final_utterance(
+                                    websocket,
+                                    full_utterance,
+                                    "deepgram",
+                                    selected_lang,
+                                    semantic_parser,
+                                    session_state,
+                                )
+                                utterance_buffer.clear()
+                            except Exception as parse_err:
+                                logger.error(f"Gemini semantic parsing error: {parse_err}")
+                                await websocket.send_json({
+                                    "type": "error",
+                                    "message": "Failed to parse reminder intent.",
+                                })
+        except websockets.exceptions.ConnectionClosed:
+            pass
+        except Exception as exc:
+            logger.error(f"Deepgram receive loop error: {exc}")
+
+    dg_task = asyncio.create_task(receive_from_deepgram())
 
     try:
         while True:
             message = await websocket.receive()
-
             if "bytes" in message and message["bytes"]:
-                pcm_chunk = message["bytes"]
-                emitted_chunks = vad_buffer.process_chunk(pcm_chunk)
-
-                for wav_bytes, is_final in emitted_chunks:
-                    try:
-                        text_chunk = await STTFactory.transcribe_with_failover(wav_bytes)
-                        if text_chunk and text_chunk.strip():
-                            session_transcript_chunks.append(text_chunk.strip())
-                            full_text = " ".join(session_transcript_chunks).strip()
-                            await websocket.send_json({
-                                "type": "transcript",
-                                "text": text_chunk.strip(),
-                                "is_final": True,
-                                "accumulated": full_text,
-                            })
-                            # Parse full accumulated session transcript with conversational self-correction
-                            try:
-                                parsed_reminder = await ParserFactory.parse_with_failover(
-                                    full_text, datetime.now()
-                                )
-                                await websocket.send_json({
-                                    "type": "reminder",
-                                    "data": parsed_reminder.model_dump(),
-                                    "transcript": full_text,
-                                })
-                            except Exception as parse_err:
-                                logger.error(f"Parser failed on speech pause interval: {parse_err}")
-                    except Exception as exc:
-                        logger.error(f"STT transcription failed on VAD chunk: {exc}")
-
+                await dg_connection.send_audio(message["bytes"])
             elif "text" in message and message["text"]:
                 try:
                     payload = json.loads(message["text"])
                 except Exception:
                     payload = {"type": message["text"]}
-
-                msg_type = payload.get("type")
-                if msg_type in ["stop", "finish", "flush"]:
-                    flushed_wav = vad_buffer.flush()
-                    if flushed_wav:
-                        try:
-                            text_chunk = await STTFactory.transcribe_with_failover(flushed_wav)
-                            if text_chunk:
-                                session_transcript_chunks.append(text_chunk)
-                        except Exception as exc:
-                            logger.error(f"STT transcription failed on flush: {exc}")
-
-                    full_text = " ".join(session_transcript_chunks).strip()
-
-                    if full_text:
-                        await websocket.send_json({
-                            "type": "transcript",
-                            "text": "",
-                            "is_final": True,
-                            "accumulated": full_text,
-                        })
-                        try:
-                            parsed_reminder = await ParserFactory.parse_with_failover(
-                                full_text, datetime.now()
-                            )
-                            await websocket.send_json({
-                                "type": "reminder",
-                                "data": parsed_reminder.model_dump(),
-                                "transcript": full_text,
-                            })
-                        except Exception as exc:
-                            logger.error(f"Parser failed on transcript: {exc}")
-                            await websocket.send_json({
-                                "type": "error",
-                                "message": "Could not parse reminder details from transcript.",
-                            })
-                    else:
-                        await websocket.send_json({
-                            "type": "empty",
-                            "message": "No speech detected.",
-                        })
-
-                    vad_buffer.reset()
-                    session_transcript_chunks.clear()
-
+                if payload.get("type") in ["stop", "finish", "flush"]:
+                    await dg_connection.finish()
+                    break
     except WebSocketDisconnect:
         logger.info("WebSocket voice client disconnected")
     except Exception as exc:
-        logger.error(f"WebSocket session error: {exc}")
+        logger.error(f"WebSocket error: {exc}")
     finally:
-        vad_buffer.reset()
+        await dg_connection.finish()
+        dg_task.cancel()
+        try:
+            await dg_task
+        except asyncio.CancelledError:
+            pass
 
-# Static Frontend Files
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 @app.get("/")
@@ -209,5 +542,4 @@ async def serve_index():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host=settings.HOST, port=settings.PORT, reload=True)
-
+    uvicorn.run("main:app", host=settings.HOST, port=settings.PORT, reload=False)

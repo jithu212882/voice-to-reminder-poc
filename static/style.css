@@ -391,3 +391,50 @@ select:focus {
   }
 }
 
+
+/* Minimal Language Selector */
+.record-wrapper {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.lang-selector {
+  display: inline-flex;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: var(--card-bg);
+  overflow: hidden;
+}
+
+.lang-btn {
+  border: none;
+  background: transparent;
+  padding: 6px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.lang-btn + .lang-btn {
+  border-left: 1px solid var(--border-color);
+}
+
+.lang-btn.active {
+  background-color: var(--text-primary);
+  color: #ffffff;
+}
+
+/* Inline Clarification Prompt */
+.clarification-banner {
+  margin-top: 8px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color);
+  background-color: #f8fafc;
+  color: var(--text-primary);
+  font-size: 14px;
+}

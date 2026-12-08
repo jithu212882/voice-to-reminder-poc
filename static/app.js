@@ -2,7 +2,9 @@ document.addEventListener("DOMContentLoaded", () => {
   // DOM Elements
   const recordBtn = document.getElementById("record-btn");
   const recordLabel = document.getElementById("record-label");
+  const langButtons = document.querySelectorAll(".lang-btn");
   const transcriptBox = document.getElementById("transcript-box");
+  const clarificationBanner = document.getElementById("clarification-banner");
   const clearTranscriptBtn = document.getElementById("clear-transcript-btn");
   const reminderForm = document.getElementById("reminder-form");
   const reminderTitle = document.getElementById("reminder-title");
@@ -15,16 +17,44 @@ document.addEventListener("DOMContentLoaded", () => {
   const remindersCount = document.getElementById("reminders-count");
 
   // State
+  let selectedLang = "en";
   let isRecording = false;
   let socket = null;
-  let audioContext = null;
   let mediaStream = null;
-  let scriptProcessor = null;
+  let mediaRecorder = null;
   let sessionTranscript = "";
 
-  // Render Transcript View
-  function updateTranscriptView() {
-    transcriptBox.textContent = sessionTranscript.trim();
+  // Language Selector
+  langButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (isRecording) return;
+      langButtons.forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      selectedLang = btn.dataset.lang || "en";
+    });
+  });
+
+  function updateTranscriptView(text, isInterim = false) {
+    const clean = (text || "").trim();
+    if (!clean) {
+      transcriptBox.textContent = "";
+      return;
+    }
+    if (isInterim) {
+      transcriptBox.innerHTML = `<span class="transcript-interim">${escapeHtml(clean)}</span>`;
+    } else {
+      transcriptBox.textContent = clean;
+    }
+  }
+
+  function showClarification(question) {
+    if (question && question.trim()) {
+      clarificationBanner.textContent = question.trim();
+      clarificationBanner.hidden = false;
+    } else {
+      clarificationBanner.textContent = "";
+      clarificationBanner.hidden = true;
+    }
   }
 
   // Handle direct manual typing into contenteditable transcript box
@@ -32,12 +62,12 @@ document.addEventListener("DOMContentLoaded", () => {
     sessionTranscript = transcriptBox.innerText;
   });
 
-  // Set default form values (today's date, 09:00)
+  // Set default form values
   function resetFormDefaults() {
     const today = new Date().toISOString().split("T")[0];
     reminderDate.value = today;
     reminderTime.value = "09:00";
-    reminderCategory.value = "To-Do";
+    reminderCategory.value = "General";
     reminderRepeat.value = "None";
     reminderAlert.value = "Morning of event";
     reminderTitle.value = "";
@@ -59,12 +89,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Clear transcript
   clearTranscriptBtn.addEventListener("click", () => {
     sessionTranscript = "";
-    updateTranscriptView();
+    updateTranscriptView("");
+    showClarification("");
   });
 
-  // Start Audio Recording & WebSocket
+  // Start Audio Recording & WebSocket using MediaRecorder (250ms timeslices)
   async function startRecording() {
     try {
+      showClarification("");
       mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
@@ -75,12 +107,19 @@ document.addEventListener("DOMContentLoaded", () => {
       });
 
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const wsUrl = `${protocol}//${window.location.host}/ws/voice`;
+      const wsUrl = `${protocol}//${window.location.host}/ws/voice?lang=${encodeURIComponent(selectedLang)}`;
       socket = new WebSocket(wsUrl);
       socket.binaryType = "arraybuffer";
 
       socket.onopen = () => {
-        setupAudioPipeline(mediaStream);
+        mediaRecorder = new MediaRecorder(mediaStream);
+        mediaRecorder.ondataavailable = async (event) => {
+          if (event.data && event.data.size > 0 && socket && socket.readyState === WebSocket.OPEN) {
+            const buffer = await event.data.arrayBuffer();
+            socket.send(buffer);
+          }
+        };
+        mediaRecorder.start(250);
         isRecording = true;
         recordBtn.classList.add("recording");
         recordLabel.textContent = "Stop Recording";
@@ -89,22 +128,33 @@ document.addEventListener("DOMContentLoaded", () => {
       socket.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data);
-          if (msg.type === "transcript") {
-            sessionTranscript = msg.accumulated || (sessionTranscript ? sessionTranscript + " " + msg.text : msg.text).trim();
-            updateTranscriptView();
-          } else if (msg.type === "reminder" && msg.data) {
-            populateReminderCard(msg.data);
-            if (msg.transcript) {
-              sessionTranscript = msg.transcript.trim();
-              updateTranscriptView();
+          if (msg.type === "interim") {
+            updateTranscriptView(msg.text, !msg.is_final);
+          } else if (msg.type === "final") {
+            sessionTranscript = msg.transcript || "";
+            updateTranscriptView(sessionTranscript, false);
+
+            if (msg.intent) {
+              if (msg.intent.needs_clarification) {
+                showClarification(msg.intent.clarification_question);
+              } else {
+                showClarification("");
+              }
+
+              if (msg.record && msg.intent.action !== "delete") {
+                populateReminderCard(msg.record);
+              } else if (msg.intent.title) {
+                populateFromIntent(msg.intent);
+              }
             }
-            if (!isRecording && socket && socket.readyState === WebSocket.OPEN) {
-              socket.close();
+
+            if (Array.isArray(msg.reminders)) {
+              renderReminders(msg.reminders);
             }
-          } else if ((msg.type === "empty" || msg.type === "error") && !isRecording) {
-            if (socket && socket.readyState === WebSocket.OPEN) {
-              socket.close();
-            }
+          } else if (msg.type === "ignored") {
+            showClarification("");
+          } else if (msg.type === "error") {
+            showClarification(msg.message || "An error occurred.");
           }
         } catch (e) {
           console.error("Error handling message:", e);
@@ -127,91 +177,32 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  // Set up Audio Context and PCM streaming
-  function setupAudioPipeline(stream) {
-    audioContext = new (window.AudioContext || window.webkitAudioContext)();
-    const sourceNode = audioContext.createMediaStreamSource(stream);
-    const bufferSize = 4096;
-    scriptProcessor = audioContext.createScriptProcessor(bufferSize, 1, 1);
-
-    scriptProcessor.onaudioprocess = (audioProcessingEvent) => {
-      if (!isRecording || !socket || socket.readyState !== WebSocket.OPEN) {
-        return;
-      }
-      const inputBuffer = audioProcessingEvent.inputBuffer.getChannelData(0);
-      const downsampled = downsampleBuffer(
-        inputBuffer,
-        audioContext.sampleRate,
-        16000
-      );
-      const pcm16 = floatTo16BitPCM(downsampled);
-      socket.send(pcm16);
-    };
-
-    sourceNode.connect(scriptProcessor);
-    scriptProcessor.connect(audioContext.destination);
-  }
-
-  // Stop Recording
   function stopRecording() {
     if (!isRecording) return;
     isRecording = false;
     recordBtn.classList.remove("recording");
     recordLabel.textContent = "Record Reminder";
 
-    // Flush remaining audio buffer to server
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify({ type: "flush" }));
-    }
-
-    if (scriptProcessor) {
-      scriptProcessor.disconnect();
-      scriptProcessor = null;
-    }
-
-    if (audioContext && audioContext.state !== "closed") {
-      audioContext.close();
-      audioContext = null;
+    if (mediaRecorder && mediaRecorder.state !== "inactive") {
+      mediaRecorder.stop();
+      mediaRecorder = null;
     }
 
     if (mediaStream) {
       mediaStream.getTracks().forEach((track) => track.stop());
       mediaStream = null;
     }
+
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: "flush" }));
+      setTimeout(() => {
+        if (socket && socket.readyState === WebSocket.OPEN) {
+          socket.close();
+        }
+      }, 600);
+    }
   }
 
-  // Linear Interpolation Downsampling to 16000Hz
-  function downsampleBuffer(buffer, inputSampleRate, targetSampleRate = 16000) {
-    if (inputSampleRate === targetSampleRate) {
-      return buffer;
-    }
-    const sampleRateRatio = inputSampleRate / targetSampleRate;
-    const newLength = Math.round(buffer.length / sampleRateRatio);
-    const result = new Float32Array(newLength);
-
-    for (let i = 0; i < newLength; i++) {
-      const pos = i * sampleRateRatio;
-      const idx = Math.floor(pos);
-      const fraction = pos - idx;
-      const nextIdx = idx + 1 < buffer.length ? idx + 1 : idx;
-      result[i] = buffer[idx] + fraction * (buffer[nextIdx] - buffer[idx]);
-    }
-    return result;
-  }
-
-  // Float32 to 16-bit PCM Converter
-  function floatTo16BitPCM(float32Array) {
-    const buffer = new ArrayBuffer(float32Array.length * 2);
-    const view = new DataView(buffer);
-    let offset = 0;
-    for (let i = 0; i < float32Array.length; i++, offset += 2) {
-      const s = Math.max(-1, Math.min(1, float32Array[i]));
-      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-    }
-    return buffer;
-  }
-
-  // Populate form with parsed data
   function populateReminderCard(data) {
     if (data.title) reminderTitle.value = data.title;
     if (data.category) reminderCategory.value = data.category;
@@ -221,11 +212,23 @@ document.addEventListener("DOMContentLoaded", () => {
     if (data.advance_alert) reminderAlert.value = data.advance_alert;
   }
 
-  // Save Reminder Handler
+  function populateFromIntent(intent) {
+    if (intent.title) reminderTitle.value = intent.title;
+    if (intent.category) reminderCategory.value = intent.category;
+    if (intent.due_datetime_ist) {
+      const parts = intent.due_datetime_ist.split("T");
+      if (parts.length === 2) {
+        reminderDate.value = parts[0];
+        reminderTime.value = parts[1].slice(0, 5);
+      }
+    }
+  }
+
+  // Save Reminder Form Submit
   reminderForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     const payload = {
-      title: reminderTitle.value.trim() || "Untitled Reminder",
+      title: reminderTitle.value.trim(),
       category: reminderCategory.value,
       date: reminderDate.value,
       time: reminderTime.value,
@@ -240,34 +243,31 @@ document.addEventListener("DOMContentLoaded", () => {
         body: JSON.stringify(payload),
       });
 
-      if (!res.ok) {
-        throw new Error("Failed to save reminder");
+      if (res.ok) {
+        resetFormDefaults();
+        sessionTranscript = "";
+        updateTranscriptView("");
+        showClarification("");
+        await loadReminders();
       }
-
-      resetFormDefaults();
-      confirmedTranscript = "";
-      interimTranscript = "";
-      updateTranscriptView();
-      await loadReminders();
     } catch (err) {
-      console.error("Save error:", err);
-      alert("Could not save reminder. Please try again.");
+      console.error("Failed to save reminder:", err);
     }
   });
 
-  // Load Reminders from API
+  // Load Reminders from SQLite API
   async function loadReminders() {
     try {
       const res = await fetch("/api/reminders");
-      if (!res.ok) return;
-      const reminders = await res.json();
-      renderReminders(reminders);
+      if (res.ok) {
+        const reminders = await res.json();
+        renderReminders(reminders);
+      }
     } catch (err) {
-      console.error("Load error:", err);
+      console.error("Failed to load reminders:", err);
     }
   }
 
-  // Render Saved Reminders List
   function renderReminders(reminders) {
     remindersList.innerHTML = "";
     const count = reminders.length;
@@ -311,7 +311,6 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // Delete Reminder
   async function deleteReminder(id) {
     try {
       const res = await fetch(`/api/reminders/${id}`, { method: "DELETE" });
@@ -323,7 +322,6 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  // Format Helpers
   function formatDisplayDate(dateStr) {
     if (!dateStr) return "";
     try {
@@ -358,4 +356,3 @@ document.addEventListener("DOMContentLoaded", () => {
     return div.innerHTML;
   }
 });
-
