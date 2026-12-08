@@ -9,7 +9,7 @@ from urllib.parse import urlencode
 
 import httpx
 import websockets
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -48,10 +48,12 @@ logging.basicConfig(level=logging.INFO, handlers=[log_handler])
 logger = logging.getLogger("voice_reminder_service")
 
 LANGUAGE_ROUTING = {
-    "en": {"provider": "deepgram", "language": "en-IN", "model": "nova-3"},
+    "en": {"provider": "sarvam", "language": "en-IN", "model": "saaras:v4"},
     "hi": {"provider": "sarvam", "language": "hi-IN", "model": "saaras:v4"},
     "ta": {"provider": "sarvam", "language": "ta-IN", "model": "saaras:v4"},
 }
+
+sarvam_http_client = httpx.AsyncClient(timeout=30.0)
 
 async def transcribe_with_sarvam(audio_bytes: bytes, language_code: str) -> str:
     if not settings.SARVAM_API_KEY:
@@ -64,19 +66,18 @@ async def transcribe_with_sarvam(audio_bytes: bytes, language_code: str) -> str:
     files = {"file": ("audio.webm", audio_bytes, "audio/webm")}
     data = {
         "model": "saaras:v4",
-        "mode": "codemix",
+        "mode": "transcribe" if language_code == "en-IN" else "codemix",
         "language_code": language_code,
     }
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        response = await client.post(
-            "https://api.sarvam.ai/speech-to-text",
-            headers=headers,
-            files=files,
-            data=data,
-        )
-        if response.status_code >= 400:
-            raise RuntimeError(f"Sarvam API HTTP {response.status_code}: {response.text}")
-        return response.json().get("transcript", "").strip()
+    response = await sarvam_http_client.post(
+        "https://api.sarvam.ai/speech-to-text",
+        headers=headers,
+        files=files,
+        data=data,
+    )
+    if response.status_code >= 400:
+        raise RuntimeError(f"Sarvam API HTTP {response.status_code}: {response.text}")
+    return response.json().get("transcript", "").strip()
 
 DEEPGRAM_KEYTERMS = [
     "Zunotel",
@@ -217,7 +218,7 @@ async def process_final_utterance(
         return
 
     session_state["in_clarification"] = bool(intent.needs_clarification)
-    db_result = execute_reminder_intent(intent)
+    db_result = execute_reminder_intent(intent) or {"executed": False, "record": None}
 
     date_str = ""
     time_str = "09:00"
@@ -240,8 +241,8 @@ async def process_final_utterance(
         "time": time_str,
         "repeat": repeat_label,
         "intent": intent.model_dump(),
-        "executed": db_result["executed"],
-        "record": db_result["record"],
+        "executed": db_result.get("executed", False),
+        "record": db_result.get("record"),
         "reminders": get_reminders(),
     }
     print("[WS FINAL SENT]", json.dumps({
@@ -329,7 +330,7 @@ async def process_final_utterance(
         return
 
     session_state["in_clarification"] = bool(intent.needs_clarification)
-    db_result = execute_reminder_intent(intent)
+    db_result = execute_reminder_intent(intent) or {"executed": False, "record": None}
 
     date_str = ""
     time_str = "09:00"
@@ -352,8 +353,8 @@ async def process_final_utterance(
         "time": time_str,
         "repeat": repeat_label,
         "intent": intent.model_dump(),
-        "executed": db_result["executed"],
-        "record": db_result["record"],
+        "executed": db_result.get("executed", False),
+        "record": db_result.get("record"),
         "reminders": get_reminders(),
     }
     print("[WS FINAL SENT]", json.dumps({
@@ -410,6 +411,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    return Response(status_code=204)
+
 @app.get("/health")
 async def health_check() -> Dict[str, Any]:
     return {
@@ -425,29 +430,33 @@ async def parse_transcript_rest(payload: Dict[str, Any]) -> Dict[str, Any]:
     transcript = (payload.get("transcript") or "").strip()
     lang = payload.get("lang", "en")
     if not transcript:
-        raise HTTPException(status_code=400, detail="transcript is required")
-    parser = GeminiSemanticParser()
-    intent = await parser.parse(transcript, lang, get_reminders())
-    date_str = ""
-    time_str = "09:00"
-    if intent.due_datetime_ist:
-        try:
-            dt = datetime.fromisoformat(intent.due_datetime_ist)
-            date_str = dt.strftime("%Y-%m-%d")
-            time_str = dt.strftime("%H:%M")
-        except ValueError:
-            pass
-    return {
-        "type": "final",
-        "transcript": transcript,
-        "action": intent.action,
-        "title": intent.title,
-        "category": intent.category,
-        "date": date_str,
-        "time": time_str,
-        "repeat": rrule_to_repeat_label(intent.recurrence_rrule),
-        "intent": intent.model_dump(),
-    }
+        return {"type": "ignored", "transcript": ""}
+    try:
+        parser = GeminiSemanticParser()
+        intent = await parser.parse(transcript, lang, get_reminders())
+        date_str = ""
+        time_str = "09:00"
+        if intent.due_datetime_ist:
+            try:
+                dt = datetime.fromisoformat(intent.due_datetime_ist)
+                date_str = dt.strftime("%Y-%m-%d")
+                time_str = dt.strftime("%H:%M")
+            except ValueError:
+                pass
+        return {
+            "type": "final",
+            "transcript": transcript,
+            "action": intent.action,
+            "title": intent.title,
+            "category": intent.category,
+            "date": date_str,
+            "time": time_str,
+            "repeat": rrule_to_repeat_label(intent.recurrence_rrule),
+            "intent": intent.model_dump(),
+        }
+    except Exception as exc:
+        logger.exception(f"REST /api/parse error: {exc}")
+        return {"type": "error", "message": "Unable to parse transcript."}
 
 @app.get("/api/reminders")
 async def list_reminders() -> List[Dict[str, Any]]:
@@ -477,8 +486,10 @@ async def voice_stream_endpoint(websocket: WebSocket, lang: str = Query(default=
     semantic_parser = GeminiSemanticParser()
     session_state = {"in_clarification": False}
 
-    # Route Tamil & Hindi to Sarvam AI STT
-    if route["provider"] == "sarvam":
+    # Route Tamil & Hindi (or EN when EN_STT_PROVIDER=sarvam) to Sarvam AI STT
+    use_sarvam_for_en = selected_lang == "en" and settings.EN_STT_PROVIDER == "sarvam"
+    if route["provider"] == "sarvam" or use_sarvam_for_en:
+        sarvam_lang = "en-IN" if use_sarvam_for_en else route["language"]
         if not settings.SARVAM_API_KEY:
             await websocket.send_json({
                 "type": "error",
@@ -507,7 +518,7 @@ async def voice_stream_endpoint(websocket: WebSocket, lang: str = Query(default=
                         if audio_buffer:
                             try:
                                 transcript = await transcribe_with_sarvam(
-                                    bytes(audio_buffer), route["language"]
+                                    bytes(audio_buffer), sarvam_lang
                                 )
                                 if transcript:
                                     await websocket.send_json({
@@ -532,7 +543,7 @@ async def voice_stream_endpoint(websocket: WebSocket, lang: str = Query(default=
                                 logger.exception(f"Sarvam STT / Gemini error: {exc}")
                                 await websocket.send_json({
                                     "type": "error",
-                                    "message": str(exc),
+                                    "message": "Sorry, I couldn't process that audio. Please try again.",
                                 })
                         break
         except WebSocketDisconnect:
@@ -575,7 +586,7 @@ async def voice_stream_endpoint(websocket: WebSocket, lang: str = Query(default=
                                     resp = await client.post(
                                         "https://api.deepgram.com/v1/listen",
                                         params={
-                                            "model": "nova-3",
+                                            "model": "nova-2",
                                             "language": "en-IN",
                                             "smart_format": "true",
                                             "punctuate": "true",
@@ -616,7 +627,7 @@ async def voice_stream_endpoint(websocket: WebSocket, lang: str = Query(default=
                                 logger.exception(f"Deepgram STT / Gemini error: {exc}")
                                 await websocket.send_json({
                                     "type": "error",
-                                    "message": str(exc),
+                                    "message": "Sorry, I couldn't process that audio. Please try again.",
                                 })
                         break
         except WebSocketDisconnect:

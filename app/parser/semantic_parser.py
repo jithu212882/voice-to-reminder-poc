@@ -189,8 +189,14 @@ Respond strictly matching the `ReminderIntent` JSON schema."""
                         temperature=0.0,
                     ),
                 )
-                raw_text = response.text or "{}"
-                data = json.loads(raw_text)
+                raw_text = (response.text or "{}").strip()
+                if raw_text.startswith("```"):
+                    raw_text = raw_text.strip("`").strip()
+                    if raw_text.lower().startswith("json"):
+                        raw_text = raw_text[4:].strip()
+                data = json.loads(raw_text) if raw_text else {}
+                if not isinstance(data, dict):
+                    data = {}
                 intent = ReminderIntent(**data)
                 intent.due_datetime_ist = validate_ist_datetime(intent.due_datetime_ist)
                 intent.recurrence_rrule = validate_rrule(intent.recurrence_rrule)
@@ -204,5 +210,39 @@ Respond strictly matching the `ReminderIntent` JSON schema."""
             except Exception as exc:
                 last_err = exc
                 logger.warning(f"Gemini model {model} failed: {exc}")
+
+        # Fallback to Groq, then LocalRules if Gemini is unavailable
+        from app.parser.factory import ParserFactory
+        for fallback_provider in (["groq", "local_rules"] if settings.GROQ_API_KEY else ["local_rules"]):
+            try:
+                logger.warning(f"Gemini unavailable ({last_err}); falling back to {fallback_provider}.")
+                fb_parser = ParserFactory.get_parser(fallback_provider)
+                fb_res = await fb_parser.parse(transcript, datetime.now(IST_TZ))
+                repeat_map = {
+                    "Yearly": "FREQ=YEARLY",
+                    "Monthly": "FREQ=MONTHLY",
+                    "Weekly": "FREQ=WEEKLY",
+                    "Daily": "FREQ=DAILY",
+                }
+                cat_map = {
+                    "Work": "Work",
+                    "Meeting": "Work",
+                    "Personal": "Personal",
+                    "Birthday": "Personal",
+                    "Anniversary": "Personal",
+                    "Health": "Health",
+                    "Finance": "Finance",
+                }
+                return ReminderIntent(
+                    action="create",
+                    title=fb_res.title,
+                    occasion_type="birthday" if fb_res.category == "Birthday" else ("anniversary" if fb_res.category == "Anniversary" else "other"),
+                    due_datetime_ist=f"{fb_res.date}T{fb_res.time}:00+05:30",
+                    recurrence_rrule=repeat_map.get(fb_res.repeat),
+                    category=cat_map.get(fb_res.category, "General"),
+                    needs_clarification=False,
+                )
+            except Exception as fb_err:
+                logger.error(f"Fallback parser {fallback_provider} failed: {fb_err}")
 
         raise last_err or RuntimeError("Gemini semantic parsing failed")

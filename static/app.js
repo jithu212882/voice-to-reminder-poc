@@ -186,32 +186,13 @@ document.addEventListener("DOMContentLoaded", () => {
           const msg = JSON.parse(event.data);
           if (msg.type === "interim") {
             updateTranscriptView(msg.text, !msg.is_final);
-            if (msg.is_final && msg.text) {
-              if (finalFallbackTimer) clearTimeout(finalFallbackTimer);
-              const fallbackText = msg.text;
-              finalFallbackTimer = setTimeout(async () => {
-                try {
-                  const res = await fetch("/api/parse", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ transcript: fallbackText, lang: selectedLang }),
-                  });
-                  if (res.ok) {
-                    const parsed = await res.json();
-                    if (parsed.title) {
-                      populateReminderCard(parsed);
-                    }
-                  }
-                } catch (err) {
-                  console.error("Fallback /api/parse error:", err);
-                }
-              }, 300);
+            if (msg.is_final) {
+              reminderTitle.placeholder = "Extracting reminder details...";
+              reminderForm.style.opacity = "0.7";
             }
           } else if (msg.type === "final") {
-            if (finalFallbackTimer) {
-              clearTimeout(finalFallbackTimer);
-              finalFallbackTimer = null;
-            }
+            reminderTitle.placeholder = "e.g., Sarah's Birthday";
+            reminderForm.style.opacity = "1";
             console.log("[WS Final]", msg);
             sessionTranscript = msg.transcript || "";
             updateTranscriptView(sessionTranscript, false);
@@ -247,11 +228,18 @@ document.addEventListener("DOMContentLoaded", () => {
               socket.close();
             }
           } else if (msg.type === "ignored") {
+            reminderTitle.placeholder = "e.g., Sarah's Birthday";
+            reminderForm.style.opacity = "1";
             showClarification("");
+            if (!sessionTranscript || transcriptBox.textContent.trim() === "Listening...") {
+              updateTranscriptView("");
+            }
             if (!isRecording && socket && socket.readyState === WebSocket.OPEN) {
               socket.close();
             }
           } else if (msg.type === "error") {
+            reminderTitle.placeholder = "e.g., Sarah's Birthday";
+            reminderForm.style.opacity = "1";
             showClarification(msg.message || "An error occurred.");
             if (!isRecording && socket && socket.readyState === WebSocket.OPEN) {
               socket.close();
@@ -309,12 +297,26 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  function normalizeRepeatValue(val) {
+    if (!val) return "None";
+    const upper = String(val).trim().toUpperCase();
+    if (upper.includes("DAILY")) return "Daily";
+    if (upper.includes("WEEKLY")) return "Weekly";
+    if (upper.includes("MONTHLY")) return "Monthly";
+    if (upper.includes("YEARLY")) return "Yearly";
+    return "None";
+  }
+
   function populateReminderCard(data) {
+    if (!data || typeof data !== "object") return;
     if (data.title) reminderTitle.value = data.title;
-    if (data.category) reminderCategory.value = data.category;
+    const validCategories = Array.from(reminderCategory.options).map((o) => o.value);
+    reminderCategory.value = validCategories.includes(data.category) ? data.category : "General";
     if (data.date) reminderDate.value = data.date;
     if (data.time) reminderTime.value = data.time;
-    if (data.repeat) reminderRepeat.value = data.repeat;
+    const normalizedRepeat = normalizeRepeatValue(data.repeat);
+    const validRepeats = Array.from(reminderRepeat.options).map((o) => o.value);
+    reminderRepeat.value = validRepeats.includes(normalizedRepeat) ? normalizedRepeat : "None";
     if (data.advance_alert) reminderAlert.value = data.advance_alert;
   }
 

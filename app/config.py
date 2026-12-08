@@ -7,6 +7,7 @@ load_dotenv(override=True)
 
 class Settings(BaseSettings):
     STT_PROVIDER: Literal["groq", "sarvam", "local_whisper", "deepgram"] = "groq"
+    EN_STT_PROVIDER: Literal["deepgram", "sarvam"] = "deepgram"
     PARSER_PROVIDER: Literal["groq", "gemini", "local_rules"] = "groq"
     ENABLE_FAILOVER: bool = True
 
